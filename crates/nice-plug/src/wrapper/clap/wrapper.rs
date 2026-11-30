@@ -437,21 +437,15 @@ impl<P: ClapPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
                 }
             }
             Task::LatencyChanged => match &*self.host_latency.borrow() {
-                Some(host_latency) => {
+                Some(_host_latency) => {
                     crate::nice_debug_assert!(is_gui_thread);
 
-                    // The plugin needs to be deactivated in order for the latency to change. If
-                    // it's already deactivated we can notify the host immediately, otherwise we
-                    // need to request a restart and remember to notify the host of the latency
-                    // change in the `activate` function.
-                    //
-                    // In practice, ignoring the activation status would be fine for many hosts, but
-                    // following the specification is probably a good idea regardless :)
+                    // Per CLAP's latency.h, `clap_host_latency::changed()` may only be called
+                    // within `clap_plugin::activate()`. Mark latency changed so the next
+                    // `activate()` notifies the host, and request a restart if currently active.
+                    self.latency_changed.store(true, Ordering::SeqCst);
                     if self.is_activated.load(Ordering::SeqCst) {
-                        self.latency_changed.store(true, Ordering::SeqCst);
                         self.request_restart();
-                    } else {
-                        unsafe_clap_call! { host_latency=>changed(&*self.host_callback) };
                     }
                 }
                 None => {
@@ -1548,6 +1542,19 @@ impl<P: ClapPlugin> Wrapper<P> {
         if old_latency != samples {
             let task_posted = self.schedule_gui(Task::LatencyChanged);
             crate::nice_debug_assert!(task_posted, "The task queue is full, dropping task...");
+        }
+    }
+
+    pub fn set_latency_samples_from_activate(&self, samples: u32) {
+        // Called inside `clap_plugin::activate()` on the main thread, where
+        // `clap_host_latency::changed()` is permitted directly. Updating here avoids
+        // scheduling `Task::LatencyChanged`, which could run after `deactivate()`.
+        let old_latency = self.current_latency.swap(samples, Ordering::SeqCst);
+        self.latency_changed.store(false, Ordering::SeqCst);
+        if old_latency != samples
+            && let Some(host_latency) = &*self.host_latency.borrow()
+        {
+            unsafe_clap_call! { host_latency=>changed(&*self.host_callback) };
         }
     }
 
